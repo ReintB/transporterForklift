@@ -311,6 +311,21 @@ typedef struct {
 
 #define RAD_TO_DEG_F                57.2957795131f
 
+#define DEG_TO_RAD_F                0.01745329252f
+
+/* Bobot gyro pada complementary filter yaw (0..1).
+ * 0.98 = gyro pegang gerakan cepat, encoder mengoreksi drift pelan-pelan.
+ * Turunkan kalau heading masih melayang saat robot diam;
+ * naikkan kalau roda mecanum sering slip saat berputar.
+ */
+#define YAW_FUSION_ALPHA            0.98f
+
+/* Ubah ke -1.0f kalau sumbu Z IMU terpasang menghadap ke bawah, yaitu
+ * kalau imu_gyro_z_dps berlawanan tanda dengan arah putar robot.
+ * Cek dengan memutar robot CCW: wz_gyro_radps harus POSITIF.
+ */
+#define IMU_GYRO_Z_SIGN             1.0f
+
 #define SQRT_HALF_F                 0.70710678118f
 
 /* Toleransi stop 360° sekitar 3 derajat */
@@ -724,17 +739,27 @@ volatile float test_angular_radps = 0.80f;
 
 /* =========================================================
 
- * ENCODER BASED YAW ESTIMATION
+ * YAW ESTIMATION - FUSI GYRO + ENCODER
 
  *
 
- * Digunakan terutama untuk test rotate 360°.
+ * wz_est_radps adalah hasil fusi yang dipakai untuk integrasi
 
- * Belum menggantikan IMU.
+ * heading. Sumbernya dipisah supaya keduanya bisa dibandingkan
+
+ * langsung di Live Expressions saat menala YAW_FUSION_ALPHA.
 
  * ========================================================= */
 
 volatile float wz_est_radps = 0.0f;
+
+/* Sumber terpisah, untuk diagnosis. Saat robot berputar mantap,
+ * wz_gyro_radps dan wz_wheel_radps harus berdekatan; selisih besar
+ * berarti roda slip atau IMU_GYRO_Z_SIGN terbalik.
+ */
+volatile float wz_gyro_radps = 0.0f;
+volatile float wz_wheel_radps = 0.0f;
+volatile uint8_t yaw_using_gyro = 0;
 
 volatile float yaw_est_rad = 0.0f;
 
@@ -875,7 +900,7 @@ void Motion_SetWheelPattern(
 
         float m4);
 
-void Update_Yaw_From_Wheels(void);
+void Update_Yaw(void);
 
 uint8_t ICM20948_Init(void);
 
@@ -2203,7 +2228,7 @@ void Motion_SetWheelPattern(
 
 /* =========================================================
 
- * ESTIMATE ROBOT YAW FROM 4 WHEEL RPM
+ * ESTIMATE ROBOT YAW - FUSI GYRO + ENCODER
 
  * =========================================================
 
@@ -2213,17 +2238,23 @@ void Motion_SetWheelPattern(
 
  *
 
- * Ini encoder-based heading estimation.
+ * Encoder memberi wz dari forward kinematics 4 roda. Nilainya
+
+ * tidak melayang, tapi salah begitu roda mecanum slip.
 
  *
 
- * Karena roda mecanum dapat slip, nilai ini cocok untuk
+ * Gyro tidak peduli slip, tapi bias sisanya menumpuk saat
 
- * testing tetapi bukan pengganti IMU untuk heading presisi.
+ * diintegrasikan. Complementary filter mengambil sisi baik
+
+ * keduanya: gyro untuk gerakan cepat, encoder sebagai jangkar
+
+ * jangka panjang.
 
  *
 
- * Rumus:
+ * Rumus wz encoder:
 
  *
 
@@ -2241,7 +2272,7 @@ void Motion_SetWheelPattern(
 
  */
 
-void Update_Yaw_From_Wheels(void)
+void Update_Yaw(void)
 
 {
 
@@ -2252,6 +2283,10 @@ void Update_Yaw_From_Wheels(void)
     if (L <= 0.0001f)
 
     {
+
+        wz_wheel_radps = 0.0f;
+
+        wz_gyro_radps = 0.0f;
 
         wz_est_radps = 0.0f;
 
@@ -2273,13 +2308,35 @@ void Update_Yaw_From_Wheels(void)
 
     /* Forward kinematics - angular velocity robot */
 
-    wz_est_radps =
+    wz_wheel_radps =
 
         (WHEEL_RADIUS_M / (4.0f * L))
 
         *
 
         (-w1 + w2 - w3 + w4);
+
+    /* Gyro hanya dipercaya kalau sensornya hidup DAN bias-nya sudah
+     * dihitung. Tanpa dua-duanya, jatuh balik ke encoder murni --
+     * perilaku lama -- daripada memasukkan offset mentah ke heading.
+     */
+    if (imu_connected && imu_gyro_calibrated)
+    {
+        wz_gyro_radps =
+            IMU_GYRO_Z_SIGN * imu_gyro_z_dps * DEG_TO_RAD_F;
+
+        wz_est_radps =
+            YAW_FUSION_ALPHA * wz_gyro_radps +
+            (1.0f - YAW_FUSION_ALPHA) * wz_wheel_radps;
+
+        yaw_using_gyro = 1;
+    }
+    else
+    {
+        wz_gyro_radps = 0.0f;
+        wz_est_radps  = wz_wheel_radps;
+        yaw_using_gyro = 0;
+    }
 
     /* Integrasi dengan control loop 10 ms */
 
@@ -3180,7 +3237,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
          * ===================================================== */
 
-        Update_Yaw_From_Wheels();
+        Update_Yaw();
 
         /* =========================================================
 
