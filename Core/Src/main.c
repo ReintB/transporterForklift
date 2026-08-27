@@ -356,9 +356,9 @@ typedef struct {
 #define ICM20948_BANK0           0x00
 #define ICM20948_BANK2           0x20
 
-// Skala sesuai range yang di-set di ICM20948_Init(): accel +-4g, gyro +-500dps
-#define ICM20948_ACCEL_SENS      8192.0f   // LSB per 1g
-#define ICM20948_GYRO_SENS       65.5f     // LSB per 1 deg/s
+// Skala sesuai range yang di-set di ICM20948_Init():
+#define ICM20948_ACCEL_SENS      16384.0f  // LSB per 1g  (+-2g)
+#define ICM20948_GYRO_SENS       131.0f    // LSB per 1 deg/s  (+-250dps)
 
 #define IMU_READ_INTERVAL_MS     20        // polling IMU tiap 20ms (50Hz)
 /* USER CODE END PD */
@@ -3365,7 +3365,7 @@ static uint8_t ICM20948_ReadByte(uint8_t bank, uint8_t reg, uint8_t *data)
 }
 
 // Init IMU: cari address (0x68 lalu 0x69), reset, wake up, cek WHO_AM_I,
-// set range accel +-4g & gyro +-500dps
+// set range accel +-2g & gyro +-250dps (FS_SEL=00, DLPF aktif)
 uint8_t ICM20948_Init(void)
 {
     uint8_t data;
