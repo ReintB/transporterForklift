@@ -803,6 +803,14 @@ volatile float imu_gyro_y_dps = 0.0f;
 volatile float imu_gyro_z_dps = 0.0f;
 
 
+// Bias gyro (deg/s) hasil ICM20948_CalibrateGyro(), dikurangkan tiap pembacaan.
+// Sensor MEMS punya offset non-nol saat diam; tanpa ini integrasi yaw melayang.
+volatile float imu_gyro_x_bias = 0.0f;
+volatile float imu_gyro_y_bias = 0.0f;
+volatile float imu_gyro_z_bias = 0.0f;
+volatile uint8_t imu_gyro_calibrated = 0;
+
+
 // angle
 
 volatile float imu_roll_deg = 0.0f;
@@ -874,6 +882,8 @@ uint8_t ICM20948_Init(void);
 uint8_t ICM20948_CheckWHOAMI(void);
 
 void ICM20948_ReadAccelGyro(void);
+
+uint8_t ICM20948_CalibrateGyro(uint16_t samples);
 
 void ICM20948_Update(void);
 /* USER CODE END PFP */
@@ -995,6 +1005,9 @@ int main(void)
   HAL_Delay(50);
 
   ICM20948_CheckWHOAMI();
+
+  // Robot HARUS diam selama ~1.4 detik berikutnya, kalau tidak bias-nya salah.
+  ICM20948_CalibrateGyro(500);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -3673,15 +3686,15 @@ void ICM20948_ReadAccelGyro(void)
 
 
         imu_gyro_x_dps =
-            (float)gyro_raw_x / ICM20948_GYRO_SENS;
+            (float)gyro_raw_x / ICM20948_GYRO_SENS - imu_gyro_x_bias;
 
 
         imu_gyro_y_dps =
-            (float)gyro_raw_y / ICM20948_GYRO_SENS;
+            (float)gyro_raw_y / ICM20948_GYRO_SENS - imu_gyro_y_bias;
 
 
         imu_gyro_z_dps =
-            (float)gyro_raw_z / ICM20948_GYRO_SENS;
+            (float)gyro_raw_z / ICM20948_GYRO_SENS - imu_gyro_z_bias;
 
     }
     else
@@ -3718,6 +3731,46 @@ void ICM20948_ReadAccelGyro(void)
 
 // Dipanggil tiap loop dari main() - membatasi pembacaan IMU sendiri
 // jadi tiap 20ms (gak perlu baca tiap 10ms loop, IMU gak secepat itu perlu)
+// Rata-ratakan pembacaan gyro saat robot DIAM untuk mendapat offset nol.
+// Panggil sekali saat boot, setelah ICM20948_Init() berhasil.
+// Naikkan `samples` kalau bias hasilnya masih goyang antar power-cycle.
+uint8_t ICM20948_CalibrateGyro(uint16_t samples)
+{
+    int32_t sum_x = 0, sum_y = 0, sum_z = 0;
+    uint16_t ok = 0;
+    uint8_t buf[6];
+
+    imu_gyro_calibrated = 0;
+    imu_gyro_x_bias = 0.0f;
+    imu_gyro_y_bias = 0.0f;
+    imu_gyro_z_bias = 0.0f;
+
+    if (!imu_connected || samples == 0) return 0;
+
+    for (uint16_t i = 0; i < samples; i++)
+    {
+        if (HAL_I2C_Mem_Read(&hi2c1, imu_i2c_addr, ICM20948_GYRO_XOUT_H,
+                I2C_MEMADD_SIZE_8BIT, buf, 6, 100) == HAL_OK)
+        {
+            sum_x += (int16_t)((buf[0]<<8)|buf[1]);
+            sum_y += (int16_t)((buf[2]<<8)|buf[3]);
+            sum_z += (int16_t)((buf[4]<<8)|buf[5]);
+            ok++;
+        }
+        HAL_Delay(2);
+    }
+
+    // Bias dari sampel yang terlalu sedikit lebih berbahaya daripada tanpa bias.
+    if (ok < samples / 2) return 0;
+
+    imu_gyro_x_bias = ((float)sum_x / (float)ok) / ICM20948_GYRO_SENS;
+    imu_gyro_y_bias = ((float)sum_y / (float)ok) / ICM20948_GYRO_SENS;
+    imu_gyro_z_bias = ((float)sum_z / (float)ok) / ICM20948_GYRO_SENS;
+
+    imu_gyro_calibrated = 1;
+    return 1;
+}
+
 void ICM20948_Update(void)
 {
     uint32_t now = HAL_GetTick();
