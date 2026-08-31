@@ -311,6 +311,21 @@ typedef struct {
 
 #define RAD_TO_DEG_F                57.2957795131f
 
+#define DEG_TO_RAD_F                0.01745329252f
+
+/* Bobot gyro pada complementary filter yaw (0..1).
+ * 0.98 = gyro pegang gerakan cepat, encoder mengoreksi drift pelan-pelan.
+ * Turunkan kalau heading masih melayang saat robot diam;
+ * naikkan kalau roda mecanum sering slip saat berputar.
+ */
+#define YAW_FUSION_ALPHA            0.98f
+
+/* Ubah ke -1.0f kalau sumbu Z IMU terpasang menghadap ke bawah, yaitu
+ * kalau imu_gyro_z_dps berlawanan tanda dengan arah putar robot.
+ * Cek dengan memutar robot CCW: wz_gyro_radps harus POSITIF.
+ */
+#define IMU_GYRO_Z_SIGN             1.0f
+
 #define SQRT_HALF_F                 0.70710678118f
 
 /* Toleransi stop 360° sekitar 3 derajat */
@@ -356,9 +371,9 @@ typedef struct {
 #define ICM20948_BANK0           0x00
 #define ICM20948_BANK2           0x20
 
-// Skala sesuai range yang di-set di ICM20948_Init(): accel +-4g, gyro +-500dps
-#define ICM20948_ACCEL_SENS      8192.0f   // LSB per 1g
-#define ICM20948_GYRO_SENS       65.5f     // LSB per 1 deg/s
+// Skala sesuai range yang di-set di ICM20948_Init():
+#define ICM20948_ACCEL_SENS      16384.0f  // LSB per 1g  (+-2g)
+#define ICM20948_GYRO_SENS       131.0f    // LSB per 1 deg/s  (+-250dps)
 
 #define IMU_READ_INTERVAL_MS     20        // polling IMU tiap 20ms (50Hz)
 /* USER CODE END PD */
@@ -724,17 +739,27 @@ volatile float test_angular_radps = 0.80f;
 
 /* =========================================================
 
- * ENCODER BASED YAW ESTIMATION
+ * YAW ESTIMATION - FUSI GYRO + ENCODER
 
  *
 
- * Digunakan terutama untuk test rotate 360°.
+ * wz_est_radps adalah hasil fusi yang dipakai untuk integrasi
 
- * Belum menggantikan IMU.
+ * heading. Sumbernya dipisah supaya keduanya bisa dibandingkan
+
+ * langsung di Live Expressions saat menala YAW_FUSION_ALPHA.
 
  * ========================================================= */
 
 volatile float wz_est_radps = 0.0f;
+
+/* Sumber terpisah, untuk diagnosis. Saat robot berputar mantap,
+ * wz_gyro_radps dan wz_wheel_radps harus berdekatan; selisih besar
+ * berarti roda slip atau IMU_GYRO_Z_SIGN terbalik.
+ */
+volatile float wz_gyro_radps = 0.0f;
+volatile float wz_wheel_radps = 0.0f;
+volatile uint8_t yaw_using_gyro = 0;
 
 volatile float yaw_est_rad = 0.0f;
 
@@ -803,6 +828,14 @@ volatile float imu_gyro_y_dps = 0.0f;
 volatile float imu_gyro_z_dps = 0.0f;
 
 
+// Bias gyro (deg/s) hasil ICM20948_CalibrateGyro(), dikurangkan tiap pembacaan.
+// Sensor MEMS punya offset non-nol saat diam; tanpa ini integrasi yaw melayang.
+volatile float imu_gyro_x_bias = 0.0f;
+volatile float imu_gyro_y_bias = 0.0f;
+volatile float imu_gyro_z_bias = 0.0f;
+volatile uint8_t imu_gyro_calibrated = 0;
+
+
 // angle
 
 volatile float imu_roll_deg = 0.0f;
@@ -867,13 +900,15 @@ void Motion_SetWheelPattern(
 
         float m4);
 
-void Update_Yaw_From_Wheels(void);
+void Update_Yaw(void);
 
 uint8_t ICM20948_Init(void);
 
 uint8_t ICM20948_CheckWHOAMI(void);
 
 void ICM20948_ReadAccelGyro(void);
+
+uint8_t ICM20948_CalibrateGyro(uint16_t samples);
 
 void ICM20948_Update(void);
 /* USER CODE END PFP */
@@ -995,6 +1030,9 @@ int main(void)
   HAL_Delay(50);
 
   ICM20948_CheckWHOAMI();
+
+  // Robot HARUS diam selama ~1.4 detik berikutnya, kalau tidak bias-nya salah.
+  ICM20948_CalibrateGyro(500);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -2190,7 +2228,7 @@ void Motion_SetWheelPattern(
 
 /* =========================================================
 
- * ESTIMATE ROBOT YAW FROM 4 WHEEL RPM
+ * ESTIMATE ROBOT YAW - FUSI GYRO + ENCODER
 
  * =========================================================
 
@@ -2200,17 +2238,23 @@ void Motion_SetWheelPattern(
 
  *
 
- * Ini encoder-based heading estimation.
+ * Encoder memberi wz dari forward kinematics 4 roda. Nilainya
+
+ * tidak melayang, tapi salah begitu roda mecanum slip.
 
  *
 
- * Karena roda mecanum dapat slip, nilai ini cocok untuk
+ * Gyro tidak peduli slip, tapi bias sisanya menumpuk saat
 
- * testing tetapi bukan pengganti IMU untuk heading presisi.
+ * diintegrasikan. Complementary filter mengambil sisi baik
+
+ * keduanya: gyro untuk gerakan cepat, encoder sebagai jangkar
+
+ * jangka panjang.
 
  *
 
- * Rumus:
+ * Rumus wz encoder:
 
  *
 
@@ -2228,7 +2272,7 @@ void Motion_SetWheelPattern(
 
  */
 
-void Update_Yaw_From_Wheels(void)
+void Update_Yaw(void)
 
 {
 
@@ -2239,6 +2283,10 @@ void Update_Yaw_From_Wheels(void)
     if (L <= 0.0001f)
 
     {
+
+        wz_wheel_radps = 0.0f;
+
+        wz_gyro_radps = 0.0f;
 
         wz_est_radps = 0.0f;
 
@@ -2260,13 +2308,35 @@ void Update_Yaw_From_Wheels(void)
 
     /* Forward kinematics - angular velocity robot */
 
-    wz_est_radps =
+    wz_wheel_radps =
 
         (WHEEL_RADIUS_M / (4.0f * L))
 
         *
 
         (-w1 + w2 - w3 + w4);
+
+    /* Gyro hanya dipercaya kalau sensornya hidup DAN bias-nya sudah
+     * dihitung. Tanpa dua-duanya, jatuh balik ke encoder murni --
+     * perilaku lama -- daripada memasukkan offset mentah ke heading.
+     */
+    if (imu_connected && imu_gyro_calibrated)
+    {
+        wz_gyro_radps =
+            IMU_GYRO_Z_SIGN * imu_gyro_z_dps * DEG_TO_RAD_F;
+
+        wz_est_radps =
+            YAW_FUSION_ALPHA * wz_gyro_radps +
+            (1.0f - YAW_FUSION_ALPHA) * wz_wheel_radps;
+
+        yaw_using_gyro = 1;
+    }
+    else
+    {
+        wz_gyro_radps = 0.0f;
+        wz_est_radps  = wz_wheel_radps;
+        yaw_using_gyro = 0;
+    }
 
     /* Integrasi dengan control loop 10 ms */
 
@@ -3167,7 +3237,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
          * ===================================================== */
 
-        Update_Yaw_From_Wheels();
+        Update_Yaw();
 
         /* =========================================================
 
@@ -3365,7 +3435,7 @@ static uint8_t ICM20948_ReadByte(uint8_t bank, uint8_t reg, uint8_t *data)
 }
 
 // Init IMU: cari address (0x68 lalu 0x69), reset, wake up, cek WHO_AM_I,
-// set range accel +-4g & gyro +-500dps
+// set range accel +-2g & gyro +-250dps (FS_SEL=00, DLPF aktif)
 uint8_t ICM20948_Init(void)
 {
     uint8_t data;
@@ -3673,15 +3743,15 @@ void ICM20948_ReadAccelGyro(void)
 
 
         imu_gyro_x_dps =
-            (float)gyro_raw_x / ICM20948_GYRO_SENS;
+            (float)gyro_raw_x / ICM20948_GYRO_SENS - imu_gyro_x_bias;
 
 
         imu_gyro_y_dps =
-            (float)gyro_raw_y / ICM20948_GYRO_SENS;
+            (float)gyro_raw_y / ICM20948_GYRO_SENS - imu_gyro_y_bias;
 
 
         imu_gyro_z_dps =
-            (float)gyro_raw_z / ICM20948_GYRO_SENS;
+            (float)gyro_raw_z / ICM20948_GYRO_SENS - imu_gyro_z_bias;
 
     }
     else
@@ -3718,6 +3788,46 @@ void ICM20948_ReadAccelGyro(void)
 
 // Dipanggil tiap loop dari main() - membatasi pembacaan IMU sendiri
 // jadi tiap 20ms (gak perlu baca tiap 10ms loop, IMU gak secepat itu perlu)
+// Rata-ratakan pembacaan gyro saat robot DIAM untuk mendapat offset nol.
+// Panggil sekali saat boot, setelah ICM20948_Init() berhasil.
+// Naikkan `samples` kalau bias hasilnya masih goyang antar power-cycle.
+uint8_t ICM20948_CalibrateGyro(uint16_t samples)
+{
+    int32_t sum_x = 0, sum_y = 0, sum_z = 0;
+    uint16_t ok = 0;
+    uint8_t buf[6];
+
+    imu_gyro_calibrated = 0;
+    imu_gyro_x_bias = 0.0f;
+    imu_gyro_y_bias = 0.0f;
+    imu_gyro_z_bias = 0.0f;
+
+    if (!imu_connected || samples == 0) return 0;
+
+    for (uint16_t i = 0; i < samples; i++)
+    {
+        if (HAL_I2C_Mem_Read(&hi2c1, imu_i2c_addr, ICM20948_GYRO_XOUT_H,
+                I2C_MEMADD_SIZE_8BIT, buf, 6, 100) == HAL_OK)
+        {
+            sum_x += (int16_t)((buf[0]<<8)|buf[1]);
+            sum_y += (int16_t)((buf[2]<<8)|buf[3]);
+            sum_z += (int16_t)((buf[4]<<8)|buf[5]);
+            ok++;
+        }
+        HAL_Delay(2);
+    }
+
+    // Bias dari sampel yang terlalu sedikit lebih berbahaya daripada tanpa bias.
+    if (ok < samples / 2) return 0;
+
+    imu_gyro_x_bias = ((float)sum_x / (float)ok) / ICM20948_GYRO_SENS;
+    imu_gyro_y_bias = ((float)sum_y / (float)ok) / ICM20948_GYRO_SENS;
+    imu_gyro_z_bias = ((float)sum_z / (float)ok) / ICM20948_GYRO_SENS;
+
+    imu_gyro_calibrated = 1;
+    return 1;
+}
+
 void ICM20948_Update(void)
 {
     uint32_t now = HAL_GetTick();
