@@ -182,6 +182,27 @@ typedef struct {
  */
 #define PWM_LIMIT_70_PERCENT          700
 
+/* =========================================================
+ * SERVO DS3235 35KG -- PA8 (TIM1_CH1)
+ * =========================================================
+ *
+ * Timer TIM1 di-set 1MHz tick (prescaler 83 @ 84MHz), ARR 19999 ->
+ * periode 20ms (50Hz), CCR1 langsung dalam satuan mikrodetik (1
+ * tick = 1us). Standar sinyal servo hobi.
+ *
+ * NILAI PULSA MIN/MAX INI ASUMSI UMUM (500-2500us, dipakai banyak
+ * servo digital modern termasuk kebanyakan DS3235) -- WAJIB
+ * dicocokkan ke datasheet DS3235 Anda yang sebenarnya sebelum
+ * dipercaya penuh. Kalau servo terasa "mentok"/berbunyi kasar di
+ * salah satu ujung rentang sudut, itu tanda nilai ini perlu
+ * disempitkan.
+ */
+#define SERVO_PULSE_MIN_US       500U    // sudut SERVO_ANGLE_MIN_DEG
+#define SERVO_PULSE_MAX_US       2500U   // sudut SERVO_ANGLE_MAX_DEG
+
+#define SERVO_ANGLE_MIN_DEG      0.0f
+#define SERVO_ANGLE_MAX_DEG      180.0f
+
 #define CMD_RAMP_DT                   0.01f
 #define CMD_LINEAR_ACCEL_MPS2         1.80f
 #define CMD_LINEAR_DECEL_MPS2         2.40f
@@ -238,16 +259,106 @@ typedef struct {
 
 /* Berapa kali BERTURUT-TURUT baca gyro gagal sebelum IMU dianggap
  * disconnected -> field-oriented turun otomatis ke robot-centric.
- * 5 x ~20ms polling interval = sekitar 100ms downtime sebelum
+ * 10 x ~20ms polling interval = sekitar 200ms downtime sebelum
  * declared unhealthy. Jangan set terlalu kecil (1-2), nanti sekali
- * glitch I2C langsung jatuh ke robot-centric padahal cuma noise. */
-#define IMU_FAIL_THRESHOLD          5U
+ * glitch I2C langsung jatuh ke robot-centric padahal cuma noise.
+ *
+ * DINAIKKAN dari 5 ke 10 setelah EMI shielding terpasang.
+ * Alasannya: sebelum shielding, kegagalan I2C-nya masif/terus-menerus
+ * -- menaikkan threshold saat itu berarti memaksa sistem memakai data
+ * gyro yang genuinely rusak dalam jumlah besar (justru berbahaya untuk
+ * field-oriented yang bergantung penuh ke heading akurat). Setelah
+ * shielding, sisa kegagalan sifatnya sporadis/terisolasi -- threshold
+ * yang lebih longgar jadi masuk akal supaya beberapa glitch tunggal
+ * tidak langsung memicu disconnect + reconnect + reset state.
+ *
+ * TRADE-OFF: deteksi disconnect molor dari ~100ms ke ~200ms. Kalau IMU
+ * memang benar-benar bermasalah (bukan cuma glitch), selama ~200ms itu
+ * robot masih memakai heading terakhir yang mungkin sudah basi untuk
+ * field-oriented, sedikit lebih lambat jatuh ke fallback robot-centric.
+ * Kalau ternyata sisa flapping masih mengganggu, JANGAN naikkan lagi
+ * tanpa alasan kuat -- akar masalahnya EMI (sudah terbukti lewat tes
+ * shielding), dan menaikkan threshold terus-menerus cuma menyamarkan
+ * gejalanya sambil menurunkan kualitas data yang dipercaya sistem. */
+#define IMU_FAIL_THRESHOLD          10U
 
 /* Interval antar percobaan reconnect saat IMU disconnected.
  * Jangan terlalu sering -- ICM20948_Init() blocking (reset delay dsb),
  * dan dipanggil dari main loop setelah UART failsafe check supaya
  * tidak menunda deteksi failsafe. */
 #define IMU_RECONNECT_INTERVAL_MS   2000U
+
+/* =========================================================
+ * KALMAN FILTER -- FUSI KECEPATAN ROTASI (gyro + roda)
+ * =========================================================
+ *
+ * Yang difusi adalah KECEPATAN rotasi (wz, rad/s), BUKAN sudut
+ * yang sudah terintegrasi -- gyro dan estimasi dari roda dua-duanya
+ * cuma pengukur kecepatan sesaat, bukan referensi sudut absolut
+ * (beda dengan kompas/magnetometer). Fusi di level kecepatan lalu
+ * diintegrasikan SEKALI ke robot_yaw_rad, bukan fusi dua sudut yang
+ * masing-masing sudah drift sendiri-sendiri.
+ *
+ * SEMUA NILAI DI BAWAH INI BELUM DITUNING -- titik awal yang masuk
+ * akal berdasarkan karakteristik sensor MEMS pada umumnya, sama
+ * seperti gain PID/P-controller lain di file ini. Wajib diuji di
+ * robot nyata: kalau heading terasa "lag" (telat merespons rotasi
+ * cepat), turunkan IMU_KF_PROCESS_NOISE_Q. Kalau terasa "kasar"/
+ * noisy, naikkan IMU_KF_GYRO_MEAS_NOISE_R dan/atau
+ * IMU_KF_WHEEL_MEAS_NOISE_R.
+ */
+
+/* Q: seberapa besar kecepatan rotasi SEBENARNYA diasumsikan bisa
+ * berubah antar siklus 10ms (rad/s)^2 per siklus. Terlalu kecil ->
+ * filter lambat merespons rotasi cepat/tiba-tiba. Terlalu besar ->
+ * filter jadi terlalu percaya sensor terbaru (kehilangan manfaat
+ * fusi). CMD_ANGULAR_DECEL_RADPS2 (7.0 rad/s^2) x PID_DT (0.01s)
+ * ~= 0.07 rad/s adalah batas atas perubahan wajar per siklus --
+ * nilai Q di bawah ini jauh lebih kecil dari itu secara sengaja
+ * (filter tetap smoothing, bukan sekadar meniru sinyal mentah). */
+#define IMU_KF_PROCESS_NOISE_Q         0.0005f
+
+/* R_gyro: variance noise pengukuran instan gyro (rad/s)^2.
+ * Gyro MEMS umumnya cukup presisi untuk kecepatan SESAAT (masalah
+ * utamanya bias/drift jangka panjang, sudah ditangani terpisah lewat
+ * imu_gyro_z_bias_dps) -- nilai R di sini kecil, gyro cukup dipercaya
+ * per-sampel. Setara std-dev ~0.5 deg/s. */
+#define IMU_KF_GYRO_MEAS_NOISE_R       0.0000761f
+
+/* R_wheel: variance noise estimasi kecepatan rotasi dari roda
+ * (rad/s)^2. Lebih besar dari R_gyro secara sengaja -- estimasi dari
+ * roda rentan slip, kuantisasi encoder, dan ketidakpastian geometri
+ * (robot_lx_m/robot_ly_m), jadi kurang dipercaya per-sampel
+ * dibanding gyro. Setara std-dev ~3 deg/s. */
+#define IMU_KF_WHEEL_MEAS_NOISE_R      0.00274f
+
+/* =========================================================
+ * HEADING-LOCK -- koreksi drift heading saat operator TIDAK
+ * sedang aktif memutar (cmd_wz netral)
+ * =========================================================
+ *
+ * Terinspirasi arsitektur cascaded control PX4 (position/attitude
+ * loop cuma aktif saat channel itu "null"/tidak diperintah aktif) --
+ * di robot ini disederhanakan jadi satu loop P untuk heading saja.
+ *
+ * SEMUA NILAI DI BAWAH BELUM DITUNING -- titik awal yang masuk akal,
+ * sama seperti gain lain di file ini. Wajib diuji di robot nyata.
+ */
+
+/* Toleransi (deadband): selisih heading di bawah ini dianggap noise,
+ * TIDAK dikoreksi -- supaya tidak "gemetar" mengejar-ngejar noise
+ * sensor. Analog dengan PID_DEADBAND_RPM di kontrol roda. */
+#define HEADING_LOCK_DEADBAND_RAD       0.0175f   // ~1 derajat
+
+/* Gain P: selisih heading (rad) dikali ini jadi koreksi wz (rad/s). */
+#define HEADING_LOCK_KP                 1.0f      // (1/s)
+
+/* Batas maksimum besar koreksi -- supaya efeknya SELALU halus, tidak
+ * pernah jadi sentakan besar mendadak walau kebetulan errornya besar
+ * (misal abis reconnect IMU). Setengah dari CMD_NEUTRAL_ANGULAR_RADPS
+ * secara sengaja -- koreksi drift semestinya jauh lebih halus
+ * daripada gerakan rotasi yang benar-benar diminta operator. */
+#define HEADING_LOCK_MAX_CORRECTION_RADPS   0.025f
 
 /* =========================================================
  * STATION-KEEPING / RETURN-TO-HOME
@@ -328,6 +439,41 @@ int32_t enc_M4_last = 0;
 
 // Encoder specs
 #define COUNTS_PER_WHEEL_REV 537.6f  // 7 PPR x 4 quad x 19.2 gear
+
+/* =========================================================
+ * KALIBRASI SKALA RPM PER MOTOR -- EDIT LANGSUNG VIA LIVE EXPRESSIONS
+ * =========================================================
+ *
+ * COUNTS_PER_WHEEL_REV di atas itu SATU angka global, dipakai sama
+ * untuk keempat roda -- padahal M1/M4 itu Tipe A dan M2/M3 Tipe B
+ * (gearbox/motor beda batch, lihat mapping_motor.xlsx). Kalau rasio
+ * gear sebenarnya sedikit beda antar tipe, PID mengejar RPM yang
+ * TERUKUR benar, tapi kecepatan LINEAR sungguhan di lantai tetap
+ * beda -- robot pikir semua roda sama cepat, padahal tidak. Ini
+ * konsisten dengan drift ringan saat maju (4 tipe campur, efeknya
+ * rata-rata) tapi jadi PARAH saat strafe (M1&M4 vs M2&M3 -- persis
+ * mengelompok per tipe, bedanya jadi maksimal terlihat).
+ *
+ * rpm_scale_Mx mengalikan RPM MENTAH (sebelum filter/PID) tiap motor
+ * -- default 1.0 (tidak ada koreksi). Naikkan sedikit (misal 1.02)
+ * kalau motor itu SEBENARNYA berputar lebih cepat dari yang terukur
+ * (PID akan menahannya lebih lambat supaya "kelihatan" sesuai
+ * setpoint yang sama dengan roda lain). Turunkan sedikit (misal
+ * 0.98) untuk efek sebaliknya.
+ *
+ * CARA KALIBRASI EMPIRIS (tanpa alat ukur eksternal): perintah
+ * strafe kiri, amati arah drift secara visual. Kalau melenceng ke
+ * SATU arah tertentu, itu menunjukkan salah satu tipe (A atau B)
+ * secara EFEKTIF lebih cepat dari yang lain -- naikkan rpm_scale
+ * utuk pasangan tipe yang terlihat "kalah" (lebih lambat), ATAU
+ * turunkan pasangan yang "menang" (lebih cepat), sedikit demi
+ * sedikit (misal step 0.01-0.02), ulangi tes strafe tiap perubahan,
+ * sampai drift-nya minimal.
+ * ========================================================= */
+volatile float rpm_scale_M1 = 1.0f;   // Tipe A (Front Left)
+volatile float rpm_scale_M2 = 1.0f;   // Tipe B (Front Right)
+volatile float rpm_scale_M3 = 1.0f;   // Tipe B (Rear Left)
+volatile float rpm_scale_M4 = 1.0f;   // Tipe A (Rear Right)
 
 volatile int16_t pwm_M1 = 0;
 volatile int16_t pwm_M2 = 0;
@@ -466,10 +612,79 @@ volatile float imu_yaw_sign = 1.0f;
  * setelah beberapa saat. */
 volatile float imu_gyro_z_bias_dps = 0.0f;
 
-/* dt integrasi yaw dihitung dari tick AKTUAL antar pembacaan gyro
- * yang sukses (bukan asumsi tetap 20ms), supaya jitter polling loop
- * tidak menumpuk jadi error heading. 0 = belum ada sampel sebelumnya. */
+/* =========================================================
+ * KALMAN FILTER STATE -- fusi kecepatan rotasi gyro + roda
+ * =========================================================
+ *
+ * imu_kf_wz_rad_s: estimasi TERBAIK kecepatan rotasi robot saat ini
+ * (rad/s), hasil fusi gyro + roda. Ini yang diintegrasikan ke
+ * robot_yaw_rad tiap 10ms di HAL_TIM_PeriodElapsedCallback -- BUKAN
+ * gyro mentah lagi.
+ *
+ * imu_kf_variance: seberapa yakin filter terhadap imu_kf_wz_rad_s
+ * saat ini (rad/s)^2. Bertambah tiap 10ms (process noise Q, filter
+ * makin tidak yakin seiring waktu tanpa koreksi baru), berkurang
+ * tiap kali ada koreksi baru dari gyro ATAU roda (measurement
+ * update). Nilai awal besar (belum ada info sama sekali saat boot).
+ *
+ * PENTING: robot_yaw_rad sekarang TETAP ter-update dari estimasi
+ * roda walau imu_connected==0 (gyro tidak berkontribusi koreksi
+ * selama itu, tapi roda tetap mengoreksi tiap 10ms) -- degradasi
+ * lebih halus dibanding sebelumnya (dulu integrasi berhenti total
+ * saat gyro disconnect).
+ *
+ * DUA JALUR HEADING TERPISAH, DENGAN ALASAN:
+ *
+ * - robot_yaw_rad (fusi Kalman) dipakai untuk ODOMETRY & RETURN-TO-HOME
+ *   (Chassis_IsDisplacedFromHome, Homing_ComputeCommand, akumulasi
+ *   posisi di ISR). Di sini kontinuitas selama disconnect singkat itu
+ *   berharga, dan pemakaiannya tidak terjadi SAAT robot sedang aktif
+ *   dikendarai kombinasi translasi+rotasi (continuous re-home jalan
+ *   selama joystick aktif, homing_active cuma nyala saat idle).
+ *
+ * - imu_gyro_only_yaw_rad (gyro MURNI, TANPA fusi roda) dipakai
+ *   KHUSUS untuk transform field-oriented (Chassis_FieldToBody di
+ *   main loop). Ini ditemukan perlu setelah field-oriented jadi tidak
+ *   akurat pas kombinasi translasi+rotasi begitu Kalman filter
+ *   ditambahkan -- estimasi roda (wz_est_radps) matematis memang
+ *   membatalkan komponen translasi, TAPI itu cuma valid kalau roda
+ *   tidak slip, dan slip jauh lebih mungkin terjadi saat kombinasi
+ *   gerak dibanding rotasi murni. Mencemari heading yang dipakai
+ *   utuk KEPUTUSAN KEMUDI real-time dengan data roda yang rawan slip
+ *   itu berisiko, jadi untuk kebutuhan spesifik ini gyro murni
+ *   (seperti sebelum Kalman filter ada) yang dipakai. */
+volatile float imu_kf_wz_rad_s = 0.0f;
+volatile float imu_kf_variance = 1.0f;
+
+/* Heading gyro MURNI (rad), tanpa kontribusi estimasi roda sama
+ * sekali -- lihat penjelasan di atas kenapa ini perlu terpisah dari
+ * robot_yaw_rad. Diintegrasikan langsung di ICM20948_ReadAccelGyro()
+ * pakai dt aktual (imu_yaw_last_tick), persis seperti robot_yaw_rad
+ * sebelum Kalman filter ditambahkan. */
+volatile float imu_gyro_only_yaw_rad = 0.0f;
+
+/* dt integrasi imu_gyro_only_yaw_rad, dihitung dari tick AKTUAL
+ * antar pembacaan gyro yang sukses (bukan asumsi tetap 20ms), supaya
+ * jitter polling loop tidak menumpuk jadi error heading. 0 = belum
+ * ada sampel sebelumnya. */
 volatile uint32_t imu_yaw_last_tick = 0;
+
+/* =========================================================
+ * HEADING-LOCK STATE
+ * =========================================================
+ *
+ * heading_lock_enabled: saklar SOFTWARE, bisa diubah langsung lewat
+ * Live Expressions saat robot menyala (persis seperti imu_yaw_sign)
+ * -- 0 = mati total (perilaku sama seperti sebelum fitur ini ada),
+ * 1 = aktif.
+ *
+ * heading_lock_target_rad: heading target yang coba dipertahankan.
+ * TERUS mengikuti imu_gyro_only_yaw_rad selama robot masih benar-benar
+ * berputar (baik karena diperintah operator MAUPUN sisa momentum saat
+ * deselerasi) -- baru "dibekukan" (berhenti di-update) setelah
+ * smooth_wz_radps benar-benar ~0. Lihat logic-nya di main loop. */
+volatile uint8_t heading_lock_enabled = 1U;
+volatile float heading_lock_target_rad = 0.0f;
 
 /* Gagal baca gyro BERTURUT-TURUT (reset tiap kali sukses).
  * Dipakai untuk health-downgrade imu_connected -> 0, lihat
@@ -533,6 +748,15 @@ volatile uint8_t homing_active = 0U;
  * 12 = Rotate 360 CW
  */
 volatile uint8_t motion_cmd = MOTION_STOP;
+
+/* =========================================================
+ * SERVO DS3235 -- EDIT LANGSUNG VIA LIVE EXPRESSIONS
+ * =========================================================
+ * Ubah nilainya (0-180) saat robot menyala untuk uji posisi/putaran
+ * servo secara langsung, tanpa perlu compile ulang. Diterapkan ke
+ * PWM tiap siklus main loop lewat Servo_SetAngle().
+ */
+volatile float servo_angle_deg = 90.0f;
 
 /* =========================================================
  * TEST SPEED
@@ -655,6 +879,12 @@ float ClampFloat(
 void IMU_TallyI2CError(void);
 
 void SetMotorPWM(uint8_t motor, int16_t pwm);
+
+/* Set posisi servo DS3235 (PA8/TIM1_CH1) dalam derajat (0-180,
+ * di-clamp otomatis). Dipanggil tiap siklus main loop pakai
+ * servo_angle_deg -- ubah variabel itu lewat Live Expressions untuk
+ * uji posisi/putaran servo langsung, tanpa compile ulang. */
+void Servo_SetAngle(float angle_deg);
 float PID_Compute(PID_t *pid, float setpoint, float measurement);
 
 /* Convert chassis velocity Vx, Vy, Wz menjadi target RPM 4 roda */
@@ -743,6 +973,7 @@ int main(void)
   MX_GPIO_Init();
   MX_TIM2_Init();
   MX_TIM3_Init();
+  MX_TIM1_Init();
   MX_TIM5_Init();
   MX_USART1_UART_Init();
   MX_USART6_UART_Init();
@@ -772,6 +1003,11 @@ int main(void)
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4);
+
+  /* Servo DS3235 (PA8/TIM1_CH1) -- mulai di posisi tengah
+   * (servo_angle_deg default 90 derajat, lihat deklarasinya). */
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+  Servo_SetAngle(servo_angle_deg);
 
   // Send startup message
   char *msg = "Motor Direction Test Ready\r\n";
@@ -887,6 +1123,32 @@ int main(void)
 	          /* Acceleration/deceleration limiter */
 	          Update_SmoothedCommand();
 
+	          /* =====================================================
+	           * HEADING-LOCK -- TRACKING TARGET
+	           *
+	           * Jalan SETIAP siklus, tidak peduli cabang mana yang aktif
+	           * di bawah -- supaya target selalu konsisten dengan kondisi
+	           * rotasi terkini.
+	           *
+	           * Selama robot masih benar-benar berputar (cmd_wz_radps
+	           * non-netral ATAU smooth_wz_radps belum ~0 -- yang kedua
+	           * ini penting supaya tidak "berkelahi" melawan sisa
+	           * deselerasi sesaat setelah stick kanan dilepas), target
+	           * TERUS mengikuti heading sekarang -- belum dibekukan.
+	           * Begitu benar-benar berhenti berputar, berhenti di-update,
+	           * otomatis "terkunci" di situ.
+	           * ===================================================== */
+	          {
+	              uint8_t still_rotating =
+	                  (fabsf(cmd_wz_radps) > CMD_NEUTRAL_ANGULAR_RADPS) ||
+	                  (fabsf(smooth_wz_radps) > 0.010f);
+
+	              if ((imu_connected == 1U) && (still_rotating == 1U))
+	              {
+	                  heading_lock_target_rad = imu_gyro_only_yaw_rad;
+	              }
+	          }
+
 	          /* Saat joystick netral, command turun bertahap ke nol.
 	           * Setelah ramp selesai, reset PID dan motor.
 	           */
@@ -911,13 +1173,23 @@ int main(void)
 	               * konsisten terhadap dunia, bukan ikut berputar
 	               * mengikuti hidung robot.
 	               *
+	               * PAKAI imu_gyro_only_yaw_rad (gyro MURNI), BUKAN
+	               * robot_yaw_rad (hasil fusi Kalman dengan roda) --
+	               * estimasi roda rawan slip khususnya saat kombinasi
+	               * translasi+rotasi (persis skenario field-oriented
+	               * ini), dan mencemari heading yang dipakai untuk
+	               * keputusan kemudi real-time itu berisiko. robot_yaw_rad
+	               * (fusi) tetap dipakai di tempat lain (odometry,
+	               * return-to-home) yang justru diuntungkan oleh
+	               * kontinuitasnya saat IMU sempat disconnect.
+	               *
 	               * imu_connected == 0 -> yaw dipaksa 0 (identity),
 	               * otomatis turun ke robot-centric (body == field)
 	               * tanpa cabang kode terpisah.
 	               * ===================================================== */
 
 	              float yaw_for_transform =
-	                  (imu_connected == 1U) ? robot_yaw_rad : 0.0f;
+	                  (imu_connected == 1U) ? imu_gyro_only_yaw_rad : 0.0f;
 
 	              float body_vx_mps;
 	              float body_vy_mps;
@@ -929,10 +1201,46 @@ int main(void)
 	                  &body_vx_mps,
 	                  &body_vy_mps);
 
+	              /* =====================================================
+	               * HEADING-LOCK -- PENERAPAN KOREKSI
+	               *
+	               * Cuma aktif kalau: saklar ON, TIDAK sedang homing
+	               * (Homing_ComputeCommand() sudah punya kontrol heading
+	               * sendiri menuju home_yaw_rad -- dua P-controller
+	               * menuju target berbeda akan saling berebut), dan IMU
+	               * connected (butuh heading yang bisa dipercaya).
+	               *
+	               * wz_for_ik = smooth_wz_radps + koreksi kecil (dengan
+	               * deadband & clamp) -- operator TETAP bisa override
+	               * kapan saja cukup dengan menyentuh stick kanan (itu
+	               * langsung membuat still_rotating=1 di atas, target
+	               * ikut update lagi, error otomatis ~0).
+	               * ===================================================== */
+
+	              float wz_for_ik = smooth_wz_radps;
+
+	              if ((heading_lock_enabled == 1U) &&
+	                  (homing_active == 0U) &&
+	                  (imu_connected == 1U))
+	              {
+	                  float heading_error = Chassis_NormalizeAngle(
+	                      heading_lock_target_rad - imu_gyro_only_yaw_rad);
+
+	                  if (fabsf(heading_error) > HEADING_LOCK_DEADBAND_RAD)
+	                  {
+	                      float correction = ClampFloat(
+	                          heading_error * HEADING_LOCK_KP,
+	                          -HEADING_LOCK_MAX_CORRECTION_RADPS,
+	                          +HEADING_LOCK_MAX_CORRECTION_RADPS);
+
+	                      wz_for_ik += correction;
+	                  }
+	              }
+
 	              Mecanum_InverseKinematics(
 	                  body_vx_mps,
 	                  body_vy_mps,
-	                  smooth_wz_radps
+	                  wz_for_ik
 	              );
 	          }
 	      }
@@ -957,6 +1265,18 @@ int main(void)
 	          SetMotorPWM(4, pwm_M4);
 	      }
 	  }
+
+	  /* =========================================================
+	   * SERVO DS3235 -- terapkan servo_angle_deg tiap siklus.
+	   *
+	   * Independen dari control_source (jalan baik di mode ESP32
+	   * maupun Live Expressions) -- ubah servo_angle_deg lewat Live
+	   * Expressions kapan saja untuk uji posisi/putaran servo, tanpa
+	   * perlu compile ulang. Murah (satu register write), aman
+	   * dipanggil tiap 10ms.
+	   * ========================================================= */
+
+	  Servo_SetAngle(servo_angle_deg);
 
 	  /* =========================================================
 	   * IMU UPDATE — sengaja diletakkan PALING TERAKHIR.
@@ -1325,34 +1645,48 @@ void UART_ProcessCommand(void)
     __enable_irq();
 
     /* =====================================================
-     * EMERGENCY STOP PACKET
+     * EMERGENCY STOP PACKET (BERDIRI SENDIRI)
      *
-     * ESP32 mengirim:
+     * ESP32/tool lain bisa mengirim:
      *   ESTOP,1  -> emergency ON
      *   ESTOP,0  -> emergency RELEASE
+     *
+     * CATATAN: sekarang ESP32 rutin (50Hz) menyematkan status
+     * emergency ke field ke-5 paket VEL, bukan lagi lewat paket
+     * "ESTOP," terpisah -- lihat komentar di parser VEL untuk
+     * alasannya (race condition UART + Robot_HardStop() berulang
+     * kalau tidak ada deteksi transisi). Command "ESTOP," ini tetap
+     * dipertahankan untuk pemakaian SESEKALI (tool debug terpisah),
+     * dengan deteksi transisi yang sama -- aman dikirim berulang
+     * kalau suatu saat dipakai lagi secara rutin.
      * ===================================================== */
     if (strncmp(localBuffer, "ESTOP,", 6) == 0)
     {
         char state = localBuffer[6];
+        uint8_t new_estop_state;
 
         if (state == '1')
         {
-            emergency_stop_active = 1U;
-            emergency_toggle_count++;
-            Robot_HardStop();
+            new_estop_state = 1U;
         }
         else if (state == '0')
         {
-            emergency_stop_active = 0U;
-            emergency_toggle_count++;
-            /* Release dari keadaan nol supaya restart tidak menghentak. */
-            Robot_HardStop();
+            new_estop_state = 0U;
         }
         else
         {
             uart_invalid_packets++;
             return;
         }
+
+        if (new_estop_state != emergency_stop_active)
+        {
+            emergency_stop_active = new_estop_state;
+            emergency_toggle_count++;
+            Robot_HardStop();
+        }
+        /* new_estop_state == emergency_stop_active -> penegasan
+         * ulang status yang sama, tidak perlu HardStop lagi. */
 
         uart_last_rx_ms = HAL_GetTick();
         uart_failsafe_active = 0U;
@@ -1370,10 +1704,15 @@ void UART_ProcessCommand(void)
      * robot SEKARANG" dijadikan referensi maju (field north)
      * untuk field-oriented control. Tidak menyentuh cmd_vx/vy/wz
      * atau emergency_stop_active, murni reset referensi heading.
-     * ===================================================== */
+     *
+     * Reset DUA-DUANYA (robot_yaw_rad hasil fusi & imu_gyro_only_yaw_rad
+     * gyro murni) supaya tetap konsisten satu sama lain -- kalau cuma
+     * satu yang direset, dua variabel itu bisa langsung berbeda jauh
+     * sejak saat ini, membingungkan perbandingan/debug ke depannya. */
     if (strncmp(localBuffer, "YAWZERO", 7) == 0)
     {
         robot_yaw_rad = 0.0f;
+        imu_gyro_only_yaw_rad = 0.0f;
 
         uart_last_rx_ms = HAL_GetTick();
         uart_failsafe_active = 0U;
@@ -1443,6 +1782,52 @@ void UART_ProcessCommand(void)
         return;
     }
 
+    /* =====================================================
+     * SERVO PACKET -- set posisi servo DS3235 (BERDIRI SENDIRI)
+     *
+     * ESP32/tool lain bisa mengirim:
+     *   SERVO,<sudut>\n
+     *
+     * Contoh:
+     *   SERVO,135.0
+     *
+     * Sudut di-clamp otomatis ke [SERVO_ANGLE_MIN_DEG,
+     * SERVO_ANGLE_MAX_DEG] oleh Servo_SetAngle() yang sudah dipanggil
+     * tiap siklus main loop -- di sini cukup timpa servo_angle_deg,
+     * tidak perlu clamp dobel.
+     *
+     * PERINGATAN: JANGAN kirim paket ini SERING (misal tiap siklus
+     * 50Hz) BERBARENGAN dengan paket VEL yang juga sering -- ISR UART
+     * (HAL_UART_RxCpltCallback) cuma punya satu buffer/satu baris
+     * siap-diproses; dua paket terpisah yang tiba berdekatan bisa
+     * saling menimpa/hilang kalau main loop belum sempat memproses
+     * yang pertama (pernah kejadian nyata: servo jadi delay beberapa
+     * detik). Untuk update RUTIN yang sering (seperti kontrol R2/L2
+     * dari joystick), tumpangkan ke field ke-4 paket VEL
+     * (VEL,vx,vy,wz,servo_angle) seperti yang dipakai ESP32 sekarang
+     * -- command SERVO,berdiri sendiri ini cukup untuk pemakaian
+     * SESEKALI (misal dari tool debug terpisah).
+     * ===================================================== */
+    if (strncmp(localBuffer, "SERVO,", 6) == 0)
+    {
+        char *servo_ptr = &localBuffer[6];
+        char *servo_endPtr;
+        float parsed_angle = strtof(servo_ptr, &servo_endPtr);
+
+        if (servo_endPtr == servo_ptr)
+        {
+            uart_invalid_packets++;
+            return;
+        }
+
+        servo_angle_deg = parsed_angle;
+
+        uart_last_rx_ms = HAL_GetTick();
+        uart_failsafe_active = 0U;
+        uart_valid_packets++;
+        return;
+    }
+
     /* Paket gerak normal harus diawali VEL, */
     if (strncmp(localBuffer, "VEL,", 4) != 0)
     {
@@ -1492,6 +1877,78 @@ void UART_ProcessCommand(void)
     {
         uart_invalid_packets++;
         return;
+    }
+
+    /* =====================================================
+     * PARSE SUDUT SERVO (OPSIONAL, field ke-4)
+     *
+     * Format lengkap sekarang: VEL,vx,vy,wz,servo_angle
+     *
+     * SENGAJA OPSIONAL -- kalau tidak ada field ke-4 (misal dari
+     * tool/firmware ESP32 lama yang cuma kirim 3 field), paket VEL
+     * tetap valid, servo_angle_deg cukup dibiarkan apa adanya (tidak
+     * diubah). Digabung ke paket VEL yang sama (bukan paket
+     * "SERVO," terpisah) supaya tidak ada race condition di UART --
+     * ISR cuma punya satu buffer/satu baris siap-diproses, dua paket
+     * terpisah yang dikirim berdekatan bisa saling menimpa/hilang
+     * kalau main loop belum sempat memproses yang pertama.
+     * ===================================================== */
+    if (*endPtr == ',')
+    {
+        ptr = endPtr + 1;
+        float parsed_servo_angle = strtof(ptr, &endPtr);
+
+        if (endPtr != ptr)
+        {
+            servo_angle_deg = parsed_servo_angle;
+        }
+        /* endPtr==ptr (field ke-4 ada koma tapi tidak valid) -> paket
+         * VEL-nya sendiri tetap dianggap valid, cuma servo_angle_deg
+         * tidak diperbarui kali ini -- tidak perlu invalid_packets++,
+         * itu cuma untuk kegagalan parse vx/vy/wz yang wajib ada. */
+
+        /* =================================================
+         * PARSE STATUS EMERGENCY (OPSIONAL, field ke-5)
+         *
+         * Format lengkap sekarang: VEL,vx,vy,wz,servo_angle,estop
+         *
+         * Digabung ke paket VEL yang sama supaya bisa dikirim ULANG
+         * tiap siklus (50Hz) tanpa race condition UART -- alasan
+         * yang SAMA dengan field servo di atas.
+         *
+         * PENTING: Robot_HardStop() HANYA dipanggil kalau statusnya
+         * benar-benar BERUBAH (transisi 0->1 atau 1->0), bukan tiap
+         * kali paket diterima. Dulu (waktu masih paket "ESTOP,"
+         * terpisah yang cuma dikirim sekali) memanggil HardStop()
+         * tiap paket itu aman. Begitu status ini ikut dikirim ulang
+         * terus-menerus tiap siklus (supaya OFF sama robust-nya
+         * dengan ON terhadap paket hilang), memanggil HardStop()
+         * tanpa deteksi transisi akan memaksa motor ke nol 50x/detik
+         * SETIAP siklus normal (estop=0 terus-menerus) -- persis bug
+         * yang bikin robot tidak bisa jalan sama sekali sampai
+         * ditemukan. Deteksi transisi ini yang membuatnya aman
+         * dikirim berulang. */
+        if (*endPtr == ',')
+        {
+            ptr = endPtr + 1;
+            float parsed_estop = strtof(ptr, &endPtr);
+
+            if (endPtr != ptr)
+            {
+                uint8_t new_estop_state =
+                    (parsed_estop >= 0.5f) ? 1U : 0U;
+
+                if (new_estop_state != emergency_stop_active)
+                {
+                    emergency_stop_active = new_estop_state;
+                    emergency_toggle_count++;
+                    Robot_HardStop();
+                }
+                /* new_estop_state == emergency_stop_active -> paket
+                 * ini cuma menegaskan ulang status yang sama, TIDAK
+                 * perlu HardStop lagi. */
+            }
+        }
     }
 
     /* =====================================================
@@ -2381,6 +2838,34 @@ void SetMotorPWM(uint8_t motor, int16_t pwm) {
     }
 }
 
+/* =========================================================
+ * SERVO DS3235 -- PA8 (TIM1_CH1)
+ * =========================================================
+ *
+ * angle_deg di-clamp ke [SERVO_ANGLE_MIN_DEG, SERVO_ANGLE_MAX_DEG],
+ * dipetakan linear ke lebar pulsa [SERVO_PULSE_MIN_US,
+ * SERVO_PULSE_MAX_US], lalu ditulis ke CCR1 TIM1 (satuan mikrodetik,
+ * karena timer sudah di-set tick 1MHz/1us lewat prescaler 83).
+ * ========================================================= */
+void Servo_SetAngle(float angle_deg)
+{
+    float angle_clamped = ClampFloat(
+        angle_deg,
+        SERVO_ANGLE_MIN_DEG,
+        SERVO_ANGLE_MAX_DEG);
+
+    float angle_fraction =
+        (angle_clamped - SERVO_ANGLE_MIN_DEG) /
+        (SERVO_ANGLE_MAX_DEG - SERVO_ANGLE_MIN_DEG);
+
+    uint16_t pulse_us = (uint16_t)(
+        (float)SERVO_PULSE_MIN_US +
+        (angle_fraction *
+         (float)(SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US)));
+
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, pulse_us);
+}
+
 // Dipanggil otomatis oleh HAL tiap TIM5 overflow (10ms sekali, 100Hz)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
@@ -2398,10 +2883,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
         enc_M4_last = enc_M4;
 
         // RPM wheel = (delta_count / counts_per_rev) * (60s / 0.01s)
-        float rpm_M1_raw = ((float)d1 / COUNTS_PER_WHEEL_REV) * 6000.0f;
-        float rpm_M2_raw = ((float)d2 / COUNTS_PER_WHEEL_REV) * 6000.0f;
-        float rpm_M3_raw = ((float)d3 / COUNTS_PER_WHEEL_REV) * 6000.0f;
-        float rpm_M4_raw = ((float)d4 / COUNTS_PER_WHEEL_REV) * 6000.0f;
+        // Dikalikan rpm_scale_Mx untuk koreksi kalibrasi per motor
+        // (lihat komentar di deklarasi rpm_scale_M1..M4).
+        float rpm_M1_raw = ((float)d1 / COUNTS_PER_WHEEL_REV) * 6000.0f * rpm_scale_M1;
+        float rpm_M2_raw = ((float)d2 / COUNTS_PER_WHEEL_REV) * 6000.0f * rpm_scale_M2;
+        float rpm_M3_raw = ((float)d3 / COUNTS_PER_WHEEL_REV) * 6000.0f * rpm_scale_M3;
+        float rpm_M4_raw = ((float)d4 / COUNTS_PER_WHEEL_REV) * 6000.0f * rpm_scale_M4;
 
         /* Low-pass RPM feedback sebelum PID */
         rpm_M1 += RPM_FILTER_ALPHA * (rpm_M1_raw - rpm_M1);
@@ -2414,6 +2901,58 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
          * dari encoder x4 empat roda
          * ===================================================== */
         Update_Yaw_From_Wheels();
+
+        /* =========================================================
+         * KALMAN PREDICT + UPDATE (roda) + INTEGRASI -- tiap 10ms
+         * =========================================================
+         *
+         * Predict: imu_kf_variance selalu bertambah tiap siklus
+         * (process noise Q) -- filter "kurang yakin" seiring waktu
+         * tanpa koreksi baru, wajar untuk model random-walk kecepatan
+         * rotasi.
+         *
+         * Update (roda): SELALU tersedia tiap 10ms (beda dengan gyro
+         * yang async ~20ms lewat I2C) -- robot_yaw_rad karena itu
+         * tetap ter-update walau gyro sedang disconnect, cuma dengan
+         * sumber roda saja (lihat komentar di deklarasi
+         * imu_kf_wz_rad_s untuk detail degradasinya).
+         *
+         * Integrasi: pakai imu_kf_wz_rad_s (hasil fusi terkini) x
+         * PID_DT (10ms tetap, presisi dari hardware timer) -- bukan
+         * lagi dt_s dari HAL_GetTick() seperti versi sebelum Kalman.
+         *
+         * Digerbang L>0.0001 sama seperti Update_Yaw_From_Wheels()
+         * sendiri -- kalau geometri robot belum diisi, wz_est_radps
+         * default 0, dan tanpa guard ini Kalman update akan menarik
+         * imu_kf_wz_rad_s ke 0 terus-menerus secara salah (geometri
+         * kosong bukan berarti robot benar-benar diam).
+         * ========================================================= */
+        {
+            float L_kf = robot_lx_m + robot_ly_m;
+
+            if (L_kf > 0.0001f)
+            {
+                imu_kf_variance += IMU_KF_PROCESS_NOISE_Q;
+
+                float kf_gain_wheel =
+                    imu_kf_variance /
+                    (imu_kf_variance + IMU_KF_WHEEL_MEAS_NOISE_R);
+
+                imu_kf_wz_rad_s +=
+                    kf_gain_wheel * (wz_est_radps - imu_kf_wz_rad_s);
+
+                imu_kf_variance *= (1.0f - kf_gain_wheel);
+
+                robot_yaw_rad += imu_kf_wz_rad_s * PID_DT;
+
+                /* Jaga robot_yaw_rad tetap dalam rentang wajar supaya
+                 * presisi float tidak menurun setelah robot berputar
+                 * ratusan/ribuan kali dalam sesi yang sangat panjang.
+                 * cosf/sinf periodik, jadi wrap ini tidak mengubah
+                 * hasil Chassis_FieldToBody(). */
+                robot_yaw_rad = fmodf(robot_yaw_rad, TWO_PI_F);
+            }
+        }
 
         /* =========================================================
          * ODOMETRY -- dead-reckoning posisi X,Y (field-frame)
@@ -3015,47 +3554,74 @@ void ICM20948_ReadAccelGyro(void)
          * beruntun (lihat IMU_FAIL_THRESHOLD). */
         imu_consec_fail = 0;
 
+        /* imu_gyro_z_dps dibiarkan RAW (tidak dikurangi bias) untuk
+         * keperluan debug/Live Expressions -- koreksi bias HANYA
+         * diterapkan di titik-titik pemakaian di bawah (Kalman update
+         * & integrasi gyro-murni), sama-sama pakai nilai terkoreksi
+         * ini supaya konsisten. */
+        float gyro_z_dps_corrected =
+            imu_gyro_z_dps - imu_gyro_z_bias_dps;
+
+        float gyro_z_radps =
+            gyro_z_dps_corrected * (PI_F / 180.0f) * imu_yaw_sign;
+
         /* =====================================================
-         * INTEGRASI HEADING (untuk field-oriented control)
+         * KALMAN UPDATE -- koreksi robot_yaw_rad (fusi, untuk
+         * odometry/return-to-home) pakai pengukuran gyro
          *
-         * Pakai dt AKTUAL antar sampel (bukan asumsi tetap
-         * IMU_READ_INTERVAL_MS), supaya jitter polling loop tidak
-         * menumpuk jadi error heading jangka panjang.
+         * Cuma mengoreksi imu_kf_wz_rad_s. TIDAK mengintegrasikan ke
+         * robot_yaw_rad di sini -- itu terjadi di
+         * HAL_TIM_PeriodElapsedCallback tiap 10ms, memakai
+         * imu_kf_wz_rad_s hasil fusi ini.
          * ===================================================== */
-
-        uint32_t yaw_now_tick = HAL_GetTick();
-
-        if (imu_yaw_last_tick != 0U)
         {
-            float dt_s =
-                (float)(yaw_now_tick - imu_yaw_last_tick) / 1000.0f;
+            /* Kalman gain: seberapa besar pengukuran gyro ini
+             * "menarik" estimasi menuju nilainya, relatif terhadap
+             * seberapa yakin filter terhadap estimasi saat ini
+             * (imu_kf_variance) vs seberapa berisik gyro
+             * (IMU_KF_GYRO_MEAS_NOISE_R). */
+            float kf_gain =
+                imu_kf_variance /
+                (imu_kf_variance + IMU_KF_GYRO_MEAS_NOISE_R);
 
-            /* Guard: dt yang tidak wajar (misal baru reconnect,
-             * atau sempat macet lama) tidak diintegrasikan supaya
-             * tidak jadi lonjakan yaw yang salah. */
-            if ((dt_s > 0.0f) && (dt_s < 0.5f))
-            {
-                /* imu_gyro_z_dps dibiarkan RAW (tidak dikurangi bias) untuk
-                 * keperluan debug/Live Expressions -- koreksi bias HANYA
-                 * diterapkan di titik integrasi ini. */
-                float gyro_z_dps_corrected =
-                    imu_gyro_z_dps - imu_gyro_z_bias_dps;
+            imu_kf_wz_rad_s +=
+                kf_gain * (gyro_z_radps - imu_kf_wz_rad_s);
 
-                float gyro_z_radps =
-                    gyro_z_dps_corrected * (PI_F / 180.0f) * imu_yaw_sign;
-
-                robot_yaw_rad += gyro_z_radps * dt_s;
-
-                /* Jaga robot_yaw_rad tetap dalam rentang wajar supaya
-                 * presisi float tidak menurun setelah robot berputar
-                 * ratusan/ribuan kali dalam sesi yang sangat panjang.
-                 * cosf/sinf periodik, jadi wrap ini tidak mengubah
-                 * hasil Chassis_FieldToBody(). */
-                robot_yaw_rad = fmodf(robot_yaw_rad, TWO_PI_F);
-            }
+            imu_kf_variance *= (1.0f - kf_gain);
         }
 
-        imu_yaw_last_tick = yaw_now_tick;
+        /* =====================================================
+         * INTEGRASI GYRO MURNI -- imu_gyro_only_yaw_rad (untuk
+         * field-oriented, lihat penjelasan di deklarasi variabel)
+         *
+         * TIDAK melalui Kalman/roda sama sekali -- integrasi
+         * langsung dari gyro pakai dt aktual, persis seperti
+         * robot_yaw_rad sebelum Kalman filter ditambahkan.
+         * ===================================================== */
+        {
+            uint32_t yaw_now_tick = HAL_GetTick();
+
+            if (imu_yaw_last_tick != 0U)
+            {
+                float dt_s =
+                    (float)(yaw_now_tick - imu_yaw_last_tick) / 1000.0f;
+
+                /* Guard: dt yang tidak wajar (misal baru reconnect,
+                 * atau sempat macet lama) tidak diintegrasikan supaya
+                 * tidak jadi lonjakan heading yang salah. */
+                if ((dt_s > 0.0f) && (dt_s < 0.5f))
+                {
+                    imu_gyro_only_yaw_rad += gyro_z_radps * dt_s;
+
+                    /* Jaga tetap dalam rentang wajar, sama alasannya
+                     * dengan wrap robot_yaw_rad di ISR TIM5. */
+                    imu_gyro_only_yaw_rad =
+                        fmodf(imu_gyro_only_yaw_rad, TWO_PI_F);
+                }
+            }
+
+            imu_yaw_last_tick = yaw_now_tick;
+        }
     }
     else
     {
@@ -3176,10 +3742,14 @@ void ICM20948_Update(void)
              * disconnect itu (jarang, tapi mungkin), posisi/heading yang
              * dilanjutkan akan sedikit salah tanpa sistem sadar -- beda
              * dengan versi reset-ke-0 yang tidak pernah berasumsi apa-apa
-             * soal itu. imu_yaw_last_tick SENGAJA juga tidak direset --
-             * guard dt_s (di ICM20948_ReadAccelGyro(), 0 < dt_s < 0.5s)
-             * yang sudah ada otomatis melindungi dari lonjakan integrasi
-             * kalau jendelanya kebetulan panjang. */
+             * soal itu. CATATAN (update setelah Kalman filter fusi
+             * gyro+roda ditambahkan): robot_yaw_rad sekarang TIDAK
+             * benar-benar "beku" selama disconnect seperti dulu --
+             * imu_kf_wz_rad_s tetap dikoreksi oleh estimasi roda tiap
+             * 10ms walau gyro tidak berkontribusi, jadi trade-off di
+             * atas kini lebih ringan dari yang tertulis: ada estimasi
+             * "terbaik yang tersedia" yang terus jalan, bukan cuma
+             * nilai statis yang dipertahankan apa adanya. */
 
             imu_consec_fail = 0U;
             imu_reconnect_count++;
